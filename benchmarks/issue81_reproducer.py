@@ -189,6 +189,7 @@ def materialize_inputs(paths):
     )
 
 
+
 def profile_stage(stage, function, get_outputs):
     dr.kernel_history_clear()
 
@@ -206,12 +207,20 @@ def profile_stage(stage, function, get_outputs):
 
     misses = sum(entry.get("cache_hit") == 0 for entry in history)
     hits = sum(entry.get("cache_hit") == 1 for entry in history)
+    disk_hits = sum(
+        entry.get("cache_disk") == 1 for entry in history
+    )
 
     print(f"  {stage}")
     print(f"    Recorded operations: {len(history)}")
     print(f"    Unique kernel hashes: {len(hashes)}")
-    print(f"    cache_hit=0: {misses}")
-    print(f"    cache_hit=1: {hits}")
+    print(f"    Cache misses: {misses}")
+    print(f"    Cache hits: {hits}")
+    print(f"    Disk cache hits: {disk_hits}")
+    print("    Kernel hashes:")
+
+    for kernel_hash in sorted(hashes):
+        print(f"      {kernel_hash}")
 
     return history, hashes, misses, hits
 
