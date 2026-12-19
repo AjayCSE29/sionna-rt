@@ -4,6 +4,9 @@
 
 """Tests for Paths component tensor construction."""
 
+# These tests intentionally exercise Paths internal state and methods.
+# pylint: disable=protected-access
+
 from types import SimpleNamespace
 
 import drjit as dr
