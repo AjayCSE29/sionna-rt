@@ -1014,7 +1014,7 @@ class Paths:
                                         num_tx, num_tx_patterns, tx_array_size,
                                         max_num_paths])
         # Scatter indices
-        f1 = max_num_paths
+        f1 = dr.opaque(mi.UInt, max_num_paths)
         f2 = tx_array_size*f1
         f3 = num_tx_patterns*f2
         f4 = num_tx*f3
@@ -1367,7 +1367,7 @@ class Paths:
         rx_ant_ind = dr.reshape(mi.TensorXu, rx_ant_ind, [total_paths_count, 1])
         rx_ind = dr.reshape(mi.TensorXu, rx_ind, [total_paths_count, 1])
         # Scatter indices
-        f1 = max_num_paths
+        f1 = dr.opaque(mi.UInt, max_num_paths)
         f2 = tx_array_size*f1
         f3 = num_tx_patterns*f2
         f4 = num_tx*f3
