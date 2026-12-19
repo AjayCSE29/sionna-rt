@@ -8,28 +8,27 @@ import drjit as dr
 import mitsuba as mi
 
 
-from pathlib import Path
 
-path = Path("benchmarks/issue81_reproducer.py")
-source = path.read_text()
+def make_paths(paths_per_tx, Paths, PathsBuffer):
+    """
+    Build a deterministic Paths fixture.
 
-start = source.index("def make_paths(")
-end = source.index("\ndef materialize_inputs(", start)
+    paths_per_tx specifies the number of paths assigned to each
+    transmitter. A zero means that transmitter has no paths.
+    """
+    paths_per_tx = list(paths_per_tx)
 
-new_function = '''
-def make_paths(num_paths, Paths, PathsBuffer):
-    total_paths = 12
-    num_tx = 6
+    total_paths = sum(paths_per_tx)
+    num_tx = len(paths_per_tx)
     depth_size = 2
 
-    if num_paths not in (2, 3, 4):
-        raise ValueError("Use path counts 2, 3, or 4.")
+    if total_paths == 0 or max(paths_per_tx) == 0:
+        raise ValueError("At least one path is required.")
 
-    active_tx = total_paths // num_paths
     source_ids = [
         tx
-        for tx in range(active_tx)
-        for _ in range(num_paths)
+        for tx, count in enumerate(paths_per_tx)
+        for _ in range(count)
     ]
 
     source_indices = mi.UInt(source_ids)
@@ -39,17 +38,22 @@ def make_paths(num_paths, Paths, PathsBuffer):
     src_tgt_id = target_indices * num_tx + source_indices
     num_paths_per_pair = dr.zeros(mi.UInt, num_tx)
 
-    path_indices = dr.scatter_inc(num_paths_per_pair, src_tgt_id)
-    dr.eval(path_indices)
+    path_indices = dr.scatter_inc(
+        num_paths_per_pair, src_tgt_id
+    )
+    dr.eval(path_indices, num_paths_per_pair)
 
-    # Keep this as a Dr.Jit scalar, just like the actual constructor.
+    # Derive the maximum from the actual Dr.Jit reduction.
     max_num_paths = dr.max(num_paths_per_pair)[0]
 
-    buffer = PathsBuffer(total_paths, depth_size, diffraction=False)
+    buffer = PathsBuffer(
+        total_paths, depth_size, diffraction=False
+    )
 
     buffer._src_indices = source_indices
     buffer._tgt_indices = target_indices
 
+    # Deterministic direction vectors.
     buffer._k_tx_x = dr.ones(mi.Float, total_paths)
     buffer._k_tx_y = dr.zeros(mi.Float, total_paths)
     buffer._k_tx_z = dr.zeros(mi.Float, total_paths)
@@ -59,19 +63,26 @@ def make_paths(num_paths, Paths, PathsBuffer):
     buffer._k_rx_z = dr.zeros(mi.Float, total_paths)
 
     buffer.a = [[dr.ones(mi.Complex2f, total_paths)]]
-    buffer.tau = dr.arange(mi.Float, total_paths) * 1e-9 + 1e-9
+    buffer.tau = (
+        dr.arange(mi.Float, total_paths) * 1e-9 + 1e-9
+    )
     buffer.doppler = dr.zeros(mi.Float, total_paths)
 
+    # Populate interaction and geometry data with non-default values.
     active = dr.full(mi.Bool, True, total_paths)
 
     from sionna.rt.constants import InteractionType
 
     for depth_value in (1, 2):
-        depth = dr.full(mi.UInt, depth_value, total_paths)
+        depth = dr.full(
+            mi.UInt, depth_value, total_paths
+        )
 
         buffer.set_interaction_type(
             depth,
-            dr.full(mi.UInt, InteractionType.SENSING, total_paths),
+            dr.full(
+                mi.UInt, InteractionType.SENSING, total_paths
+            ),
             active,
         )
 
@@ -91,14 +102,19 @@ def make_paths(num_paths, Paths, PathsBuffer):
             depth,
             mi.Point3f(
                 dr.arange(mi.Float, total_paths) + depth_value,
-                dr.full(mi.Float, depth_value + 0.25, total_paths),
-                dr.full(mi.Float, -depth_value, total_paths),
+                dr.full(
+                    mi.Float, depth_value + 0.25, total_paths
+                ),
+                dr.full(
+                    mi.Float, -depth_value, total_paths
+                ),
             ),
             active,
         )
 
     buffer.valid = active
 
+    # Construct Paths without a full ray-tracing scene.
     paths = Paths.__new__(Paths)
 
     paths._paths_buffer = buffer
@@ -129,20 +145,14 @@ def make_paths(num_paths, Paths, PathsBuffer):
     paths._tx_velocities = mi.Vector3f(
         zero(num_tx), zero(num_tx), zero(num_tx)
     )
+
     paths._rx_velocities = mi.Vector3f(
         zero(1), zero(1), zero(1)
     )
+
     paths._wavelength = 1.0
 
     return paths
-
-'''
-
-source = source[:start] + new_function + source[end:]
-source = source.replace("default=[2, 3, 5]", "default=[2, 3, 4]")
-
-path.write_text(source)
-print("Updated fixed-size benchmark fixture.")
 
 def materialize_inputs(paths):
     buffer = paths._paths_buffer
@@ -208,21 +218,24 @@ def profile_stage(stage, function, get_outputs):
 
 def main():
     parser = argparse.ArgumentParser()
+
     parser.add_argument(
         "--variant",
         default="llvm_ad_mono_polarized",
-        help="Mitsuba variant; CUDA variant is for the L4",
+        help="Mitsuba variant; CUDA is used on the L4",
     )
+
     parser.add_argument(
-        "--counts",
-        nargs="+",
-        type=int,
-        default=[2, 3, 5],
+        "--experiment",
+        choices=("stride", "buffer", "both"),
+        default="both",
     )
+
     args = parser.parse_args()
 
     mi.set_variant(args.variant)
-    
+
+    # Compatibility with Python 3.10 on the L4.
     import typing
 
     if not hasattr(typing, "Self"):
@@ -236,66 +249,133 @@ def main():
     print("Mitsuba:", mi.__version__)
     print("Variant:", args.variant)
 
-    totals = {
-        stage: {"hashes": set(), "misses": 0, "hits": 0}
-        for stage in ("_build_from_buffer()", "_build_paths_components()")
+    # Experiment 1:
+    # Fixed buffer size, changing maximum paths per pair.
+    stride_cases = [
+        ("max_paths=2, total=12", [2, 2, 2, 2, 2, 2]),
+        ("max_paths=3, total=12", [3, 3, 3, 3, 0, 0]),
+        ("max_paths=4, total=12", [4, 4, 4, 0, 0, 0]),
+    ]
+
+    # Experiment 2:
+    # Fixed maximum paths per pair and fixed transmitter count,
+    # changing total buffer size.
+    buffer_cases = [
+        ("total=10, max_paths=3", [3, 3, 2, 2]),
+        ("total=11, max_paths=3", [3, 3, 3, 2]),
+        ("total=12, max_paths=3", [3, 3, 3, 3]),
+    ]
+
+    experiments = {
+        "stride": stride_cases,
+        "buffer": buffer_cases,
     }
 
-    for num_paths in args.counts:
-        print(f"\n=== Maximum paths per pair: {num_paths} ===")
-        paths = make_paths(num_paths, Paths, PathsBuffer)
-        materialize_inputs(paths)
+    selected_experiments = (
+        experiments.items()
+        if args.experiment == "both"
+        else [(args.experiment, experiments[args.experiment])]
+    )
 
-        stage_results = [
-            (
-                "_build_from_buffer()",
-                paths._build_from_buffer,
-                lambda: (
-                    paths._valid.array,
-                    paths._a_real.array,
-                    paths._a_imag.array,
-                    paths._tau.array,
-                    paths._theta_t.array,
-                    paths._phi_t.array,
-                    paths._theta_r.array,
-                    paths._phi_r.array,
-                    paths._k_tx.array,
-                    paths._k_rx.array,
-                    paths._doppler.array,
-                ),
-            ),
-            (
-                "_build_paths_components()",
-                paths._build_paths_components,
-                lambda: (
-                    paths._interactions.array,
-                    paths._shapes.array,
-                    paths._primitives.array,
-                    paths._vertices.array,
-                ),
-            ),
-        ]
+    for experiment_name, cases in selected_experiments:
+        print(f"\n{'=' * 60}")
+        print(f"EXPERIMENT: {experiment_name.upper()}")
+        print(f"{'=' * 60}")
 
-        for name, function, get_outputs in stage_results:
-            history, hashes, misses, hits = profile_stage(
-                name, function, get_outputs
+        totals = {
+            "_build_from_buffer()": {
+                "hashes": set(),
+                "misses": 0,
+                "hits": 0,
+            },
+            "_build_paths_components()": {
+                "hashes": set(),
+                "misses": 0,
+                "hits": 0,
+            },
+        }
+
+        for label, paths_per_tx in cases:
+            print(f"\n--- {label} ---")
+            print("Paths per transmitter:", paths_per_tx)
+
+            paths = make_paths(
+                paths_per_tx, Paths, PathsBuffer
             )
-            totals[name]["hashes"].update(hashes)
-            totals[name]["misses"] += misses
-            totals[name]["hits"] += hits
 
-        print("  Output shapes:")
-        print("    coefficients:", tuple(paths._a_real.shape))
-        print("    delays:", tuple(paths._tau.shape))
-        print("    interactions:", tuple(paths._interactions.shape))
-        print("    vertices:", tuple(paths._vertices.shape))
+            materialize_inputs(paths)
 
-    print("\n=== Aggregate across path counts ===")
-    for name, values in totals.items():
-        print(f"  {name}")
-        print(f"    Distinct kernel hashes: {len(values['hashes'])}")
-        print(f"    cache_hit=0: {values['misses']}")
-        print(f"    cache_hit=1: {values['hits']}")
+            print(
+                "Actual maximum paths:",
+                int(paths._max_num_paths),
+            )
+
+            print(
+                "Buffer size:",
+                paths._paths_buffer.buffer_size,
+            )
+
+            stage_results = [
+                (
+                    "_build_from_buffer()",
+                    paths._build_from_buffer,
+                    lambda: (
+                        paths._valid.array,
+                        paths._a_real.array,
+                        paths._a_imag.array,
+                        paths._tau.array,
+                        paths._theta_t.array,
+                        paths._phi_t.array,
+                        paths._theta_r.array,
+                        paths._phi_r.array,
+                        paths._k_tx.array,
+                        paths._k_rx.array,
+                        paths._doppler.array,
+                    ),
+                ),
+                (
+                    "_build_paths_components()",
+                    paths._build_paths_components,
+                    lambda: (
+                        paths._interactions.array,
+                        paths._shapes.array,
+                        paths._primitives.array,
+                        paths._vertices.array,
+                    ),
+                ),
+            ]
+
+            for name, function, get_outputs in stage_results:
+                history, hashes, misses, hits = profile_stage(
+                    name, function, get_outputs
+                )
+
+                totals[name]["hashes"].update(hashes)
+                totals[name]["misses"] += misses
+                totals[name]["hits"] += hits
+
+            print("Output shapes:")
+            print("  coefficients:", tuple(paths._a_real.shape))
+            print("  delays:", tuple(paths._tau.shape))
+            print("  interactions:", tuple(paths._interactions.shape))
+            print("  vertices:", tuple(paths._vertices.shape))
+
+        print("\nAggregate for", experiment_name)
+
+        for name, values in totals.items():
+            print(" ", name)
+            print(
+                "    Distinct kernel hashes:",
+                len(values["hashes"]),
+            )
+            print(
+                "    cache_hit=0:",
+                values["misses"],
+            )
+            print(
+                "    cache_hit=1:",
+                values["hits"],
+            )
 
 
 if __name__ == "__main__":
