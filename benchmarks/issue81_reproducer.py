@@ -190,39 +190,93 @@ def materialize_inputs(paths):
 
 
 
-def profile_stage(stage, function, get_outputs):
+
+def profile_stage(stage, function, get_outputs, repeats=7):
+    """Report first-pass compilation and warm GPU execution timings."""
+
     dr.kernel_history_clear()
 
+    # First pass: captures newly required compilation and execution.
     with dr.scoped_set_flag(dr.JitFlag.KernelHistory):
         function()
         dr.eval(*get_outputs())
 
-    history = dr.kernel_history()
+    first_history = dr.kernel_history()
 
     hashes = {
         entry["hash"]
-        for entry in history
+        for entry in first_history
         if entry.get("hash") is not None
     }
 
-    misses = sum(entry.get("cache_hit") == 0 for entry in history)
-    hits = sum(entry.get("cache_hit") == 1 for entry in history)
+    misses = sum(
+        entry.get("cache_hit") == 0
+        for entry in first_history
+    )
+    hits = sum(
+        entry.get("cache_hit") == 1
+        for entry in first_history
+    )
     disk_hits = sum(
-        entry.get("cache_disk") == 1 for entry in history
+        entry.get("cache_disk") == 1
+        for entry in first_history
     )
 
+    def timing(history, field):
+        return sum(
+            float(entry.get(field) or 0.0)
+            for entry in history
+        )
+
     print(f"  {stage}")
-    print(f"    Recorded operations: {len(history)}")
+    print(f"    Recorded operations: {len(first_history)}")
     print(f"    Unique kernel hashes: {len(hashes)}")
     print(f"    Cache misses: {misses}")
     print(f"    Cache hits: {hits}")
     print(f"    Disk cache hits: {disk_hits}")
+
+    print("    First-pass timing (ms):")
+    print(
+        f"      Backend compile/link: "
+        f"{timing(first_history, 'backend_time'):.6f}"
+    )
+    print(
+        f"      Code generation: "
+        f"{timing(first_history, 'codegen_time'):.6f}"
+    )
+    print(
+        f"      Execution: "
+        f"{timing(first_history, 'execution_time'):.6f}"
+    )
+
+    # Warm repetitions: kernels should now be available in memory.
+    dr.kernel_history_clear()
+
+    with dr.scoped_set_flag(dr.JitFlag.KernelHistory):
+        for _ in range(repeats):
+            function()
+            dr.eval(*get_outputs())
+
+    warm_history = dr.kernel_history()
+
+    warm_execution = timing(warm_history, "execution_time")
+    warm_compile = timing(warm_history, "backend_time")
+
+    print(f"    Warm repetitions: {repeats}")
+    print(
+        f"      Average execution: "
+        f"{warm_execution / repeats:.6f} ms"
+    )
+    print(
+        f"      Average backend compile/link: "
+        f"{warm_compile / repeats:.6f} ms"
+    )
     print("    Kernel hashes:")
 
     for kernel_hash in sorted(hashes):
         print(f"      {kernel_hash}")
 
-    return history, hashes, misses, hits
+    return first_history, hashes, misses, hits
 
 
 def main():
@@ -240,7 +294,17 @@ def main():
         default="both",
     )
 
+    parser.add_argument(
+        "--repeats",
+        type=int,
+        default=7,
+        help="Number of warm repetitions per stage and case",
+    )
+
     args = parser.parse_args()
+
+    if args.repeats < 1:
+        parser.error("--repeats must be at least 1")
 
     mi.set_variant(args.variant)
 
@@ -356,7 +420,7 @@ def main():
 
             for name, function, get_outputs in stage_results:
                 history, hashes, misses, hits = profile_stage(
-                    name, function, get_outputs
+                    name, function, get_outputs, args.repeats
                 )
 
                 totals[name]["hashes"].update(hashes)
