@@ -8,19 +8,47 @@ import drjit as dr
 import mitsuba as mi
 
 
+from pathlib import Path
+
+path = Path("benchmarks/issue81_reproducer.py")
+source = path.read_text()
+
+start = source.index("def make_paths(")
+end = source.index("\ndef materialize_inputs(", start)
+
+new_function = '''
 def make_paths(num_paths, Paths, PathsBuffer):
-    total_paths = num_paths + 1
+    total_paths = 12
+    num_tx = 6
     depth_size = 2
+
+    if num_paths not in (2, 3, 4):
+        raise ValueError("Use path counts 2, 3, or 4.")
+
+    active_tx = total_paths // num_paths
+    source_ids = [
+        tx
+        for tx in range(active_tx)
+        for _ in range(num_paths)
+    ]
+
+    source_indices = mi.UInt(source_ids)
+    target_indices = dr.zeros(mi.UInt, total_paths)
+
+    # Reproduce the actual Paths constructor's path-index calculation.
+    src_tgt_id = target_indices * num_tx + source_indices
+    num_paths_per_pair = dr.zeros(mi.UInt, num_tx)
+
+    path_indices = dr.scatter_inc(num_paths_per_pair, src_tgt_id)
+    dr.eval(path_indices)
+
+    # Keep this as a Dr.Jit scalar, just like the actual constructor.
+    max_num_paths = dr.max(num_paths_per_pair)[0]
 
     buffer = PathsBuffer(total_paths, depth_size, diffraction=False)
 
-    # One path belongs to transmitter 0.
-    # num_paths paths belong to transmitter 1.
-    source_indices = mi.UInt([0] + [1] * num_paths)
-    path_indices = mi.UInt([0] + list(range(num_paths)))
-
     buffer._src_indices = source_indices
-    buffer._tgt_indices = dr.zeros(mi.UInt, total_paths)
+    buffer._tgt_indices = target_indices
 
     buffer._k_tx_x = dr.ones(mi.Float, total_paths)
     buffer._k_tx_y = dr.zeros(mi.Float, total_paths)
@@ -30,14 +58,10 @@ def make_paths(num_paths, Paths, PathsBuffer):
     buffer._k_rx_y = dr.zeros(mi.Float, total_paths)
     buffer._k_rx_z = dr.zeros(mi.Float, total_paths)
 
-    # Nonzero coefficients and delays.
     buffer.a = [[dr.ones(mi.Complex2f, total_paths)]]
-    buffer.tau = (
-        dr.arange(mi.Float, total_paths) * 1e-9 + 1e-9
-    )
+    buffer.tau = dr.arange(mi.Float, total_paths) * 1e-9 + 1e-9
     buffer.doppler = dr.zeros(mi.Float, total_paths)
 
-    # Populate both interaction depths with non-default values.
     active = dr.full(mi.Bool, True, total_paths)
 
     from sionna.rt.constants import InteractionType
@@ -75,11 +99,10 @@ def make_paths(num_paths, Paths, PathsBuffer):
 
     buffer.valid = active
 
-    # Construct the internal Paths state without a scene simulation.
     paths = Paths.__new__(Paths)
 
     paths._paths_buffer = buffer
-    paths._num_tx = 2
+    paths._num_tx = num_tx
     paths._num_rx = 1
 
     paths._eff_tx_array_size = 1
@@ -89,22 +112,22 @@ def make_paths(num_paths, Paths, PathsBuffer):
     antenna_array = SimpleNamespace(
         antenna_pattern=SimpleNamespace(patterns=[None])
     )
+
     paths._tx_array = antenna_array
     paths._rx_array = antenna_array
 
     paths._tx_ind = source_indices
-    paths._rx_ind = dr.zeros(mi.UInt, total_paths)
+    paths._rx_ind = target_indices
     paths._tx_ant_ind = dr.zeros(mi.UInt, total_paths)
     paths._rx_ant_ind = dr.zeros(mi.UInt, total_paths)
 
     paths._path_ind = path_indices
-    paths._max_num_paths = num_paths
+    paths._max_num_paths = max_num_paths
 
-    # Two transmitters, one receiver, all stationary.
     zero = lambda n: dr.zeros(mi.Float, n)
 
     paths._tx_velocities = mi.Vector3f(
-        zero(2), zero(2), zero(2)
+        zero(num_tx), zero(num_tx), zero(num_tx)
     )
     paths._rx_velocities = mi.Vector3f(
         zero(1), zero(1), zero(1)
@@ -113,6 +136,13 @@ def make_paths(num_paths, Paths, PathsBuffer):
 
     return paths
 
+'''
+
+source = source[:start] + new_function + source[end:]
+source = source.replace("default=[2, 3, 5]", "default=[2, 3, 4]")
+
+path.write_text(source)
+print("Updated fixed-size benchmark fixture.")
 
 def materialize_inputs(paths):
     buffer = paths._paths_buffer
@@ -192,6 +222,12 @@ def main():
     args = parser.parse_args()
 
     mi.set_variant(args.variant)
+    
+    import typing
+
+    if not hasattr(typing, "Self"):
+        from typing_extensions import Self
+        typing.Self = Self
 
     from sionna.rt.path_solvers.paths import Paths
     from sionna.rt.path_solvers.paths_buffer import PathsBuffer
